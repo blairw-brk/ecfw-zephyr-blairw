@@ -40,7 +40,7 @@ static const struct device *lom_mgmt_dev = DEVICE_DT_GET(DT_NODELABEL(lom_mgmt))
 K_SEM_DEFINE(lom_mgmt_sem, 0, 1);
 
 struct lom_mgmt_task {
-	struct lom_mgmt_req *req;
+	struct lom_mgmt_req_bundle *req;
 	struct lom_mgmt_res *res;
 };
 
@@ -94,7 +94,7 @@ static void lom_mgmt_i2c_cancel(void)
 	return;
 }
 
-static int lom_mgmt_i2c_request(struct lom_mgmt_req *req, struct lom_mgmt_res *res)
+static int lom_mgmt_i2c_request(struct lom_mgmt_req_bundle *req, struct lom_mgmt_res *res)
 {
 	lom_mgmt_task.req = req;
 	lom_mgmt_task.res = res;
@@ -329,7 +329,7 @@ static int do_report_lom_ip(uint8_t* req_data, struct func_ret_info* fri)
 }
 
 #ifdef LOM_MGMT_PROTO_STRESS_TESTING
-static int do_test_l3(uint8_t* req, uint8_t*res, struct func_ret_info* fri)
+static int do_test_l3_rd(uint8_t* req, uint8_t*res, struct func_ret_info* fri)
 {
 	int test_dlen = ((uint16_t)req[0] << 8) | req[1]; /* test_dlen include the timestamp */
 
@@ -348,6 +348,24 @@ static int do_test_l3(uint8_t* req, uint8_t*res, struct func_ret_info* fri)
 
 	fri->data_size = test_dlen;
 	fri->flag = RES_META_F_TIMESTAMP;
+
+	return 0;
+}
+
+static int do_test_l3_wr(uint8_t* req_dat, uint16_t dlen, struct func_ret_info* fri)
+{
+	LOG_DBG_APP("Test_Wr size %d", dlen);
+
+	/* verify content */
+	for (int i = 0; i < dlen; i++) {
+		if (req_dat[i] != (uint8_t)i) {
+			LOG_ERR("corrupt data at %d = 0x%02x, should be 0x%02x",
+				i, req_dat[i], (uint8_t)i);
+
+			SET_RET_CODE(fri, EC_RET_ERR_FAIL, 0);
+			return -1;
+		}
+	}
 
 	return 0;
 }
@@ -508,8 +526,11 @@ static int lom_mgmt_handle_request(struct lom_mgmt_task *task)
 		do_mgmt_led_ctrl(req_data, req_dlen, &fri);
 		break;
 #ifdef LOM_MGMT_PROTO_STRESS_TESTING
-	case FUNC_TEST_L3:
-		do_test_l3(req_data, res_data, &fri);
+	case FUNC_TEST_L3_RD:
+		do_test_l3_rd(req_data, res_data, &fri);
+		break;
+	case FUNC_TEST_L3_WR:
+		do_test_l3_wr(req_data, task->req->dlen, &fri);
 		break;
 #endif
 	default:

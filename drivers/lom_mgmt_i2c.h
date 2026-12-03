@@ -39,6 +39,15 @@ struct lom_mgmt_req {
 	};
 };
 
+#define REQ_BUNDLE_DLEN_MAX 2048
+#define REQ_BUNDLE_SIZE_MAX (REQ_BUNDLE_DLEN_MAX + REQ_HEAD_LEN)
+
+struct lom_mgmt_req_bundle {
+	uint8_t  func;
+	uint16_t dlen;
+	uint8_t  data[REQ_BUNDLE_DLEN_MAX];
+};
+
 #define RES_META_F_TIMESTAMP 0x08
 
 #define RES_META_DLEN_NTOH(meta) (ntohs(meta) & 0xFFF)
@@ -57,7 +66,7 @@ struct lom_mgmt_res {
 	};
 };
 
-typedef int (*lom_mgmt_i2c_cb_request_t)(struct lom_mgmt_req *req, struct lom_mgmt_res *res);
+typedef int (*lom_mgmt_i2c_cb_request_t)(struct lom_mgmt_req_bundle *req, struct lom_mgmt_res *res);
 
 typedef void (*lom_mgmt_i2c_cb_cancel_t)(void);
 
@@ -74,7 +83,7 @@ int lom_mgmt_i2c_set_avail_res(const struct device *dev, uint8_t bit, uint8_t va
 #define AVAIL_RES_POSTCODE     7
 #define AVAIL_RES_EVENT        6
 
-//#define LOM_MGMT_PROTO_STRESS_TESTING
+#define LOM_MGMT_PROTO_STRESS_TESTING
 
 enum lom_mgmt_msg_func {
 	FUNC_INV                  = 0,
@@ -92,7 +101,8 @@ enum lom_mgmt_msg_func {
 	FUNC_MGMT_LED_CTRL        , /*11*/
 
 #ifdef LOM_MGMT_PROTO_STRESS_TESTING
-	FUNC_TEST_L3              ,
+	FUNC_TEST_L3_RD           ,
+	FUNC_TEST_L3_WR           ,
 #endif
 	FUNC_COUNT,
 };

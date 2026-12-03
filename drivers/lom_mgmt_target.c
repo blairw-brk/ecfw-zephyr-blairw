@@ -35,8 +35,10 @@ LOG_MODULE_REGISTER(lom_mgmt_i2c, CONFIG_LOM_MGMT_I2C_LOG_LEVEL);
 
 #ifdef CONFIG_LOM_MGMT_I2C_DBG_APP
 #define LOG_DBG_APP(...) LOG_INF(__VA_ARGS__)
+#define LOG_DBG_APP_ERR(...) LOG_ERR(__VA_ARGS__)
 #else
 #define LOG_DBG_APP(...) (void)0
+#define LOG_DBG_APP_ERR(...)  (void)0
 #endif
 
 #define I2C_BLK_SZ 32
@@ -60,6 +62,13 @@ LOG_MODULE_REGISTER(lom_mgmt_i2c, CONFIG_LOM_MGMT_I2C_LOG_LEVEL);
 
 #define ACCESS_WR 1
 #define ACCESS_RD 0
+
+/*
+ * returns of assemble_request()
+ */
+#define	ASM_REQ_FAIL -1
+#define ASM_REQ_CMPL  0
+#define	ASM_REQ_CONT  1
 
 /*
  * STA_RECV_REQ -> STA_WAIT_PROC, STA_RECV_FINI:
@@ -116,6 +125,12 @@ struct lom_mgmt_i2c_context {
 	uint8_t  req_func_last; /* used for func FINI */
 
 	/*
+	 * Request bundle's meta data
+	 */
+	uint16_t cum_csum;      /* cumulative csum */
+	uint8_t  last_seq;
+
+	/*
 	 * Response's meta data
 	 */
 	uint16_t res_idx;       /* index for lom_mgmt_res.buf */
@@ -130,9 +145,12 @@ struct lom_mgmt_i2c_context {
 	uint8_t res_ready; /* set by EC-LOM PROC */
 
 	struct lom_mgmt_req req;
+	struct lom_mgmt_req_bundle req_bundle;
+
 	struct lom_mgmt_res res;
 };
 
+#define CUM_CSUM_SZ 2
 
 struct i2c_lom_mgmt_target_data {
 	struct i2c_target_config config;
@@ -181,7 +199,8 @@ static int lom_mgmt_func_cap[FUNC_COUNT] = {
 #endif
 
 #ifdef LOM_MGMT_PROTO_STRESS_TESTING
-	[FUNC_TEST_L3] = 1,
+	[FUNC_TEST_L3_RD] = 1,
+	[FUNC_TEST_L3_WR] = 1,
 #endif
 };
 
@@ -553,9 +572,11 @@ static bool check_csum(struct lom_mgmt_i2c_context *ctx)
 	csum_org = ctx->req.csum;
 	ctx->req.csum = 0;
 
-	for (csum = 0, i = 0; i < ctx->req.size; i++) {
+	for (csum = 0, i = 0; i < ctx->req.dlen + REQ_HEAD_LEN; i++) {
 		csum += ctx->req.buf[i];
 	}
+
+	ctx->req.csum = csum_org;
 
 	if (csum != csum_org) {
 		//LOG_DBG_APP("invalid csum 0x%02x, should be 0x%02x", csum_org, csum);
@@ -563,6 +584,80 @@ static bool check_csum(struct lom_mgmt_i2c_context *ctx)
 	}
 
 	return true;
+}
+
+static void reset_request_bundle(struct lom_mgmt_i2c_context *ctx)
+{
+	struct lom_mgmt_req_bundle *rb = &ctx->req_bundle;
+
+	rb->func = 0;
+	rb->dlen = 0;
+
+	ctx->last_seq = 0;
+	ctx->cum_csum = 0;
+}
+
+static int assemble_request(struct lom_mgmt_i2c_context *ctx)
+{
+	struct lom_mgmt_req_bundle *rb = &ctx->req_bundle;
+	struct lom_mgmt_req *req = &ctx->req;
+
+	if (rb->func == 0) { /* first part of request */
+		rb->func = req->func;
+		ctx->last_seq = req->seed;
+	}
+	else {
+		if (rb->func != req->func) {
+			LOG_DBG_APP_ERR("Unexpected request: func %d, expected %d",
+				req->func, rb->func);
+			return ASM_REQ_FAIL;
+		}
+
+		if (req->seed + 1 != ctx->last_seq) {
+			LOG_DBG_APP_ERR("Partial request segments lost: seed %d, expected %d",
+				ctx->last_seq, req->seed);
+			return ASM_REQ_FAIL;
+		}
+
+		ctx->last_seq--;
+	}
+
+	if (req->dlen) {
+		ctx->cum_csum += req->csum;
+	}
+
+	//LOG_DBG_APP(">> req_csum 0x%x, cum_csum 0x%x", req->csum, ctx->cum_csum);
+
+	uint16_t seg_data_size = req->size - REQ_HEAD_LEN;
+
+	if (seg_data_size) {
+		if (rb->dlen + seg_data_size >= REQ_BUNDLE_DLEN_MAX) {
+			LOG_DBG_APP_ERR("Oversized multi-part request");
+			return ASM_REQ_FAIL;
+		}
+
+		memcpy(&rb->data[rb->dlen], req->data, seg_data_size);
+		rb->dlen += seg_data_size;
+	}
+
+	if (ctx->last_seq == 1) { /* the last segment */
+		if (seg_data_size > req->dlen) { /* is multi-parts request */
+			/* last two byte of the last part of request is the cumulative csum */
+			uint16_t req_cum_csum = (uint16_t)(rb->data[rb->dlen-2]) << 8 | rb->data[rb->dlen-1];
+
+			if (ctx->cum_csum != req_cum_csum) {
+				LOG_DBG_APP_ERR("Corrupt multi-part request: cum_csum 0x%04x, expected 0x%04x",
+					req_cum_csum, ctx->cum_csum);
+				return ASM_REQ_FAIL;
+			}
+
+			rb->dlen -= 2; /* remove cum_csum */
+		}
+
+		return ASM_REQ_CMPL;
+	}
+
+	return ASM_REQ_CONT;
 }
 
 static void lom_mgmt_tgt_do_fini(struct lom_mgmt_i2c_context *ctx)
@@ -575,6 +670,8 @@ static void lom_mgmt_tgt_do_fini(struct lom_mgmt_i2c_context *ctx)
 
 	ctx_meta_data_reset(ctx, COM_META_ALL);
 
+	reset_request_bundle(ctx);
+
 	set_ctx_response_meta(ctx, EC_RET_READY, 0, 0, STA_READY);
 
 	ctx->req_func_last = 0;
@@ -582,33 +679,42 @@ static void lom_mgmt_tgt_do_fini(struct lom_mgmt_i2c_context *ctx)
 
 static void lom_mgmt_tgt_deliver_request(struct lom_mgmt_i2c_context *ctx)
 {
-	LOG_DBG_APP("Request: size %d, func %d, dlen %d, csum 0x%02x",
-		ctx->req.size, ctx->req.func, ctx->req.dlen, ctx->req.csum);
+	//LOG_DBG_APP("Request: size %2d, func %d, dlen %2d, csum 0x%02x",
+	//	ctx->req.size, ctx->req.func, ctx->req.dlen, ctx->req.csum);
+
+	//LOG_HEXDUMP_INF(ctx->req.buf, ctx->req.size, "REQ");
 
 	/*
 	 * Only valid requests will have an impact on the system
 	 */
 	if (ctx->req.size < REQ_HEAD_LEN || ctx->req.dlen > REQ_DLEN_MAX ||
-		(ctx->req.dlen != ctx->req.size - REQ_HEAD_LEN)) {
-		LOG_DBG_APP("Invalid request size: total %u, dlen %u", ctx->req.size, ctx->req.dlen);
+		ctx->req.dlen > ctx->req.size - REQ_HEAD_LEN) {
+		LOG_DBG_APP_ERR("Invalid request size: total %u, dlen %u", ctx->req.size, ctx->req.dlen);
 		goto error_quit;
 	}
 
-	if (check_csum(ctx) == false) {
-		LOG_DBG_APP("Invalid request csum");
+	if (ctx->req.seed == 0) {
+		LOG_DBG_APP_ERR("Invalid seed");
 		goto error_quit;
 	}
 
 	if (ctx->req.func < FUNC_FIRST || ctx->req.func >= FUNC_COUNT) {
-		LOG_DBG_APP("Invalid func %u", ctx->req.func);
+		LOG_DBG_APP_ERR("Invalid func %u", ctx->req.func);
+		goto error_quit;
+	}
+
+	if (check_csum(ctx) == false) {
+		LOG_DBG_APP_ERR("Request csum verify failed");
 		goto error_quit;
 	}
 
 	if ((ctx->state == STA_RECV_FINI && ctx->req.func != FUNC_FINI) ||
 		(ctx->state == STA_RECV_REQ && ctx->req.func == FUNC_FINI)) {
-		LOG_DBG_APP("Un-expected func %d", ctx->req.func);
+		LOG_DBG_APP_ERR("Un-expected func %d", ctx->req.func);
 		goto error_quit;
 	}
+
+	/* This is a valid request, should return response to LOM */
 
 	if (ctx->req.func == FUNC_FINI) {
 		lom_mgmt_tgt_do_fini(ctx);
@@ -619,6 +725,18 @@ static void lom_mgmt_tgt_deliver_request(struct lom_mgmt_i2c_context *ctx)
 		set_ctx_response_meta(ctx, EC_RET_ERR_NOT_IMPL, 0, 0, STA_SEND_RES);
 		return;
 	}
+
+	int ret = assemble_request(ctx);
+	if (ret == ASM_REQ_FAIL) {
+		set_ctx_response_meta(ctx, EC_RET_ERR_INV_FUNC, 0, 0, STA_READY);
+		return;
+	}
+	else if (ret == ASM_REQ_CONT) {
+		set_ctx_response_meta(ctx, EC_RET_READY, 0, 0, STA_READY);
+		return;
+	}
+
+	LOG_DBG_APP("Request: func %d, dlen %2d", ctx->req_bundle.func, ctx->req_bundle.dlen);
 
 	if (ctx->cb == NULL) { /* this should never be true under normal operation */
 		set_ctx_response_meta(ctx, EC_RET_NO_PROC, 0, 0, STA_SEND_RES);
@@ -631,7 +749,7 @@ static void lom_mgmt_tgt_deliver_request(struct lom_mgmt_i2c_context *ctx)
 
 	set_ctx_response_meta(ctx, EC_RET_RETRY, 0, 0, STA_WAIT_PROC);
 
-	ctx->cb->send_request(&ctx->req, &ctx->res);
+	ctx->cb->send_request(&ctx->req_bundle, &ctx->res);
 
 	LOG_DBG_APP("Send F<%d> to app", ctx->req.func);
 
